@@ -1,0 +1,409 @@
+"""End-to-end tests against a real PostgreSQL database and the real app."""
+import uuid
+
+import psycopg
+import pytest
+
+from app.security import hash_device_key
+from tests.conftest import auth, login, make_user
+
+
+def create_patient(client, headers, name="Mona Adel", **extra):
+    response = client.post("/api/v1/patients", headers=headers, json={"full_name": name, **extra})
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def create_device(db, patient_id, device_id="esp32-test-01"):
+    key = f"dev_{uuid.uuid4().hex}"
+    db.execute(
+        """INSERT INTO devices (device_id, patient_id, api_key_hash, api_key_prefix)
+           VALUES (%s, %s, %s, %s)""",
+        (device_id, patient_id, hash_device_key(key), key[:8]),
+    )
+    db.commit()
+    return key
+
+
+def device_post(client, key, **payload):
+    body = {"device_id": "esp32-test-01", **payload}
+    return client.post("/api/v1/device/readings", json=body, headers={"X-Device-Key": key})
+
+
+def test_health_reports_database_and_no_model_service(client):
+    response = client.get("/api/v1/health")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["database"] == "up"
+    assert body["model_service"] == "not_served_in_v1"
+
+
+def test_login_rejects_wrong_password(client, db):
+    make_user(db, "physio@test.local", "Physio12345!", "physio")
+    db.commit()
+    response = client.post(
+        "/api/v1/auth/login", json={"email": "physio@test.local", "password": "wrong-password"}
+    )
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "unauthorized"
+
+
+def test_login_and_me(client, db):
+    make_user(db, "physio@test.local", "Physio12345!", "physio", "Salma")
+    db.commit()
+    token = login(client, "physio@test.local", "Physio12345!")
+    me = client.get("/api/v1/auth/me", headers=auth(token))
+    assert me.status_code == 200
+    assert me.json()["role"] == "physio"
+    assert me.json()["full_name"] == "Salma"
+
+
+def test_missing_token_is_401(client):
+    assert client.get("/api/v1/patients").status_code == 401
+
+
+def test_patient_cannot_manage_users_or_create_patients(client, db, patient_user):
+    token = login(client, "patient@test.local", "Patient12345!")
+    assert client.get("/api/v1/users", headers=auth(token)).status_code == 403
+    assert (
+        client.post("/api/v1/patients", headers=auth(token), json={"full_name": "X Y"}).status_code
+        == 403
+    )
+
+
+def test_physio_cannot_archive_or_list_users(client, physio):
+    patient = create_patient(client, physio)
+    assert client.delete(f"/api/v1/patients/{patient['id']}", headers=physio).status_code == 403
+    assert client.get("/api/v1/users", headers=physio).status_code == 403
+
+
+def test_admin_can_create_user_and_archive_patient(client, admin, physio):
+    created = client.post(
+        "/api/v1/users",
+        headers=admin,
+        json={
+            "email": "new@test.local",
+            "password": "NewPass123!",
+            "full_name": "New Person",
+            "role": "physio",
+        },
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["role"] == "physio"
+
+    patient = create_patient(client, physio)
+    archived = client.delete(f"/api/v1/patients/{patient['id']}", headers=admin)
+    assert archived.status_code == 200
+    assert archived.json()["archived"] is True
+
+
+def test_patient_role_is_scoped_to_own_record(client, db, physio, patient_user):
+    own = create_patient(client, physio, "Own Patient", user_id=str(patient_user["id"]))
+    other = create_patient(client, physio, "Other Patient")
+
+    token = login(client, "patient@test.local", "Patient12345!")
+    assert client.get(f"/api/v1/patients/{own['id']}", headers=auth(token)).status_code == 200
+    assert client.get(f"/api/v1/patients/{other['id']}", headers=auth(token)).status_code == 403
+    listed = client.get("/api/v1/patients", headers=auth(token))
+    assert listed.status_code == 200
+    assert [row["id"] for row in listed.json()["items"]] == [own["id"]]
+
+
+def test_device_partial_reading_is_accepted_with_nulls(client, db, physio):
+    patient = create_patient(client, physio)
+    key = create_device(db, patient["id"])
+
+    response = device_post(client, key, heart_rate=78.5, spo2=97.0, finger_detected=True)
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["duplicate"] is False
+    assert body["accepted"]["heart_rate"] == 78.5
+    assert body["accepted"]["spo2"] == 97.0
+    reading = body["reading"]
+    assert reading["systolic_bp"] is None
+    assert reading["diastolic_bp"] is None
+    assert reading["temperature_c"] is None
+    assert reading["is_synthetic"] is False
+    assert "blood_pressure_not_measured" in reading["quality_flags"]
+    assert "temperature_not_measured" in reading["quality_flags"]
+    assert body["not_measured"] == ["blood_pressure", "temperature"]
+
+    latest = client.get(f"/api/v1/patients/{patient['id']}/readings/latest", headers=physio)
+    assert latest.status_code == 200
+    assert latest.json()["reading"]["heart_rate"] == 78.5
+
+
+def test_device_retry_with_same_client_ref_does_not_duplicate(client, db, physio):
+    patient = create_patient(client, physio)
+    key = create_device(db, patient["id"])
+
+    first = device_post(client, key, client_ref="esp32-test-01-1", heart_rate=80, spo2=98)
+    second = device_post(client, key, client_ref="esp32-test-01-1", heart_rate=80, spo2=98)
+    assert first.status_code == 201
+    assert second.status_code == 200
+    assert second.json()["duplicate"] is True
+    assert second.json()["reading_id"] == first.json()["reading_id"]
+    assert db.execute("SELECT count(*) AS n FROM readings").fetchone()["n"] == 1
+
+
+def test_device_key_is_required_and_checked(client, db, physio):
+    patient = create_patient(client, physio)
+    key = create_device(db, patient["id"])
+
+    no_key = client.post("/api/v1/device/readings", json={"device_id": "esp32-test-01", "heart_rate": 80})
+    assert no_key.status_code == 401
+    assert device_post(client, "dev_wrong", heart_rate=80, spo2=97).status_code == 401
+    assert device_post(client, key, heart_rate=80, spo2=97).status_code == 201
+
+
+def test_device_temperature_requires_an_explicit_source(client, db, physio):
+    patient = create_patient(client, physio)
+    key = create_device(db, patient["id"])
+
+    refused = device_post(client, key, heart_rate=80, spo2=97, temperature_c=36.8)
+    assert refused.status_code == 422
+    assert refused.json()["error"]["code"] == "unprocessable"
+    assert "temperature_source" in str(refused.json()["error"]["details"])
+
+    accepted = device_post(
+        client,
+        key,
+        heart_rate=80,
+        spo2=97,
+        temperature_c=37.2,
+        temperature_source="external_thermometer",
+    )
+    assert accepted.status_code == 201
+    assert accepted.json()["reading"]["temperature_c"] == 37.2
+
+
+def test_device_reading_without_heart_rate_or_spo2_is_rejected(client, db, physio):
+    patient = create_patient(client, physio)
+    key = create_device(db, patient["id"])
+    assert device_post(client, key, fall_detected=True).status_code == 422
+
+
+def test_device_key_cannot_read_patient_records(client, db, physio):
+    patient = create_patient(client, physio)
+    key = create_device(db, patient["id"])
+    response = client.get(f"/api/v1/patients/{patient['id']}", headers={"X-Device-Key": key})
+    assert response.status_code == 401
+
+
+def test_manual_reading_accepts_cuff_and_thermometer(client, physio):
+    patient = create_patient(client, physio)
+    response = client.post(
+        f"/api/v1/patients/{patient['id']}/readings",
+        headers=physio,
+        json={
+            "heart_rate": 76,
+            "spo2": 98,
+            "systolic_bp": 128,
+            "diastolic_bp": 82,
+            "temperature_c": 37.1,
+            "temperature_source": "external_thermometer",
+            "sensor_accuracy_pct": 95,
+        },
+    )
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["source"] == "manual"
+    assert body["is_synthetic"] is False
+    assert "manual_entry" in body["quality_flags"]
+    assert body["not_measured_notes"] == []
+
+
+def test_lone_systolic_and_unsourced_temperature_are_rejected(client, physio):
+    patient = create_patient(client, physio)
+    lone = client.post(
+        f"/api/v1/patients/{patient['id']}/readings", headers=physio, json={"systolic_bp": 130}
+    )
+    assert lone.status_code == 422
+    unsourced = client.post(
+        f"/api/v1/patients/{patient['id']}/readings", headers=physio, json={"temperature_c": 37.0}
+    )
+    assert unsourced.status_code == 422
+    empty = client.post(f"/api/v1/patients/{patient['id']}/readings", headers=physio, json={})
+    assert empty.status_code == 422
+
+
+def test_database_refuses_lone_systolic_directly(client, db, physio):
+    patient = create_patient(client, physio)
+    with pytest.raises(psycopg.errors.CheckViolation):
+        db.execute(
+            """INSERT INTO readings (patient_id, source, recorded_at, systolic_bp, is_synthetic)
+               VALUES (%s, 'manual', now(), 130, false)""",
+            (patient["id"],),
+        )
+    db.rollback()
+
+
+def test_predict_on_device_reading_reports_missing_features_and_no_label(client, db, physio):
+    patient = create_patient(client, physio)
+    key = create_device(db, patient["id"])
+    reading = device_post(client, key, heart_rate=118, spo2=94).json()["reading"]
+
+    response = client.post(f"/api/v1/readings/{reading['id']}/predict", headers=physio)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["prediction_id"] is None
+    assert body["model"]["available"] is False
+    assert body["model"]["reason"] == "incomplete_measurements"
+    assert body["model"]["missing_features"] == ["systolic_bp", "diastolic_bp", "temperature_c"]
+    assert body["model"]["disclaimer"]
+    assert "label" not in body["model"]
+    codes = [flag["code"] for flag in body["triage"]["flags"]]
+    assert "low_spo2" in codes and "tachycardia" in codes
+
+
+def test_predict_on_complete_reading_still_returns_no_model_output(client, physio):
+    patient = create_patient(client, physio)
+    reading = client.post(
+        f"/api/v1/patients/{patient['id']}/readings",
+        headers=physio,
+        json={
+            "heart_rate": 76,
+            "spo2": 98,
+            "systolic_bp": 120,
+            "diastolic_bp": 80,
+            "temperature_c": 36.9,
+            "temperature_source": "external_thermometer",
+        },
+    ).json()
+
+    body = client.post(f"/api/v1/readings/{reading['id']}/predict", headers=physio).json()
+    assert body["model"]["available"] is False
+    assert body["model"]["reason"] == "not_served_in_v1"
+    assert body["model"]["missing_features"] == []
+    listed = client.get(f"/api/v1/readings/{reading['id']}/predictions", headers=physio)
+    assert listed.json()["items"] == []
+
+
+def test_patient_cannot_request_a_prediction(client, db, physio, patient_user):
+    patient = create_patient(client, physio, "Own Patient", user_id=str(patient_user["id"]))
+    reading = client.post(
+        f"/api/v1/patients/{patient['id']}/readings",
+        headers=physio,
+        json={"heart_rate": 70, "spo2": 98},
+    ).json()
+    token = login(client, "patient@test.local", "Patient12345!")
+    assert (
+        client.post(f"/api/v1/readings/{reading['id']}/predict", headers=auth(token)).status_code
+        == 403
+    )
+
+
+def test_session_report_snapshot_marks_what_was_not_measured(client, db, physio):
+    patient = create_patient(client, physio)
+    key = create_device(db, patient["id"])
+    for index in range(3):
+        device_post(client, key, client_ref=f"ref-{index}", heart_rate=80 + index, spo2=97)
+
+    session = client.post(
+        "/api/v1/sessions",
+        headers=physio,
+        json={"patient_id": patient["id"], "exercise": "knee_extension"},
+    )
+    assert session.status_code == 201, session.text
+    session_id = session.json()["id"]
+
+    closed = client.patch(
+        f"/api/v1/sessions/{session_id}",
+        headers=physio,
+        json={"reps": 24, "pain_score": 3.5, "notes": "Tolerated well."},
+    )
+    assert closed.status_code == 200
+    assert closed.json()["reps"] == 24
+
+    report = client.post(f"/api/v1/sessions/{session_id}/report", headers=physio)
+    assert report.status_code == 201, report.text
+    summary = report.json()["summary"]
+    assert summary["readings"]["count"] == 3
+    assert summary["readings"]["measurement_coverage"] == {
+        "heart_rate": 1.0,
+        "spo2": 1.0,
+        "blood_pressure": 0.0,
+        "temperature": 0.0,
+    }
+    assert summary["data_integrity"]["not_measured"] == ["blood_pressure", "temperature"]
+    assert summary["model_output_included"] is False
+    assert "no diagnostic" in summary["disclaimer"].lower()
+    assert summary["session"]["reps"] == 24
+
+    fetched = client.get(f"/api/v1/reports/{report.json()['id']}", headers=physio)
+    assert fetched.status_code == 200
+    assert fetched.json()["summary"]["readings"]["count"] == 3
+
+    listed = client.get(f"/api/v1/patients/{patient['id']}/reports", headers=physio)
+    assert listed.json()["count"] == 1
+    assert "summary" not in listed.json()["items"][0]
+
+
+def test_report_for_explicit_period(client, physio):
+    patient = create_patient(client, physio)
+    response = client.post(
+        "/api/v1/reports",
+        headers=physio,
+        json={"patient_id": patient["id"], "notes": "No readings in this window."},
+    )
+    assert response.status_code == 201, response.text
+    summary = response.json()["summary"]
+    assert summary["readings"]["count"] == 0
+    assert summary["data_integrity"]["not_measured"] == ["blood_pressure", "temperature"]
+
+
+def test_audit_log_records_reads_and_device_writes(client, db, physio, admin):
+    patient = create_patient(client, physio)
+    key = create_device(db, patient["id"])
+    device_post(client, key, heart_rate=80, spo2=97)
+    client.get(f"/api/v1/patients/{patient['id']}", headers=physio)
+
+    log = client.get("/api/v1/audit-log", headers=admin)
+    assert log.status_code == 200
+    actions = [row["action"] for row in log.json()["items"]]
+    assert "patient.created" in actions
+    assert "reading.created" in actions
+    assert "patient.read" in actions
+    device_rows = [row for row in log.json()["items"] if row["action"] == "reading.created"]
+    assert device_rows[0]["actor_type"] == "device"
+    assert device_rows[0]["actor_device_id"]
+
+
+def test_audit_log_is_admin_only(client, physio):
+    assert client.get("/api/v1/audit-log", headers=physio).status_code == 403
+
+
+def test_rejected_write_leaves_no_audit_row(client, db, physio):
+    patient = create_patient(client, physio)
+    before = db.execute(
+        "SELECT count(*) AS n FROM audit_log WHERE action = 'reading.created'"
+    ).fetchone()["n"]
+    client.post(
+        f"/api/v1/patients/{patient['id']}/readings", headers=physio, json={"temperature_c": 37.0}
+    )
+    after = db.execute(
+        "SELECT count(*) AS n FROM audit_log WHERE action = 'reading.created'"
+    ).fetchone()["n"]
+    assert before == after
+
+
+def test_change_and_audit_commit_or_roll_back_together(client, db):
+    """The audit row is written in the request's transaction, not beside it."""
+    from app.db import get_pool
+    from app.services.audit import audit
+
+    with pytest.raises(RuntimeError):
+        with get_pool().connection() as conn:
+            conn.execute(
+                """INSERT INTO users (email, password_hash, full_name, role)
+                   VALUES ('rollback@test.local', 'x', 'Rollback', 'admin')"""
+            )
+            audit(conn, action="test.rolled_back")
+            raise RuntimeError("boom")
+
+    assert db.execute(
+        "SELECT count(*) AS n FROM users WHERE email = 'rollback@test.local'"
+    ).fetchone()["n"] == 0
+    assert db.execute(
+        "SELECT count(*) AS n FROM audit_log WHERE action = 'test.rolled_back'"
+    ).fetchone()["n"] == 0

@@ -6,8 +6,8 @@ what the React app currently does in the browser (localStorage accounts, a 60,00
 CSV parsed client-side, Web Serial) and what the old Streamlit app kept in SQLite.
 
 **What this milestone is:** a working educational telemetry slice.
-**What it is not:** a diagnostic system. It serves no model output, and it says so
-in every response that could be mistaken for one.
+**What it is not:** a diagnostic system. It serves the stored model's output and says
+in every response that could be mistaken for a diagnosis that it is not one.
 
 Read `docs/data-model.md`, `docs/api-contract.md` and `docs/hardware.md` next.
 
@@ -20,9 +20,10 @@ Read `docs/data-model.md`, `docs/api-contract.md` and `docs/hardware.md` next.
    temperature without saying where it came from gets a `422` explaining why.
 3. **Blood pressure is all-or-nothing.** A lone systolic is rejected by the API and
    by a CHECK constraint.
-4. **The model is not served.** `POST /readings/{id}/predict` returns the threshold
-   flags plus `model.available = false` and the exact missing features. It never
-   imputes values to make the model run, and it never returns a label.
+4. **The model is served, and labelled as what it is.** `POST /readings/{id}/predict`
+   returns the threshold flags plus the stored Random Forest's output, with
+   `not_a_diagnosis: true`, the measured accuracy beside it, and no label when a
+   measurement is missing. It never imputes values to make the model run.
 5. **Reports contain no model output** and carry a disclaimer saying so.
 6. **No ECG.** There is no ECG sensor and no ECG endpoint.
 

@@ -3,6 +3,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 from psycopg import Connection
+from psycopg.types.json import Jsonb
 
 from app.db import get_conn
 from app.deps import client_ip, pagination, require_roles
@@ -154,28 +155,57 @@ def predict(
     user: dict = Depends(require_roles("admin", "physio")),
     conn: Connection = Depends(get_conn),
 ):
-    """Triage flags for a stored reading, plus the model's availability.
+    """Triage flags for a stored reading, plus the stored model's output.
 
-    The model is not served in this milestone. When measurements are missing this
-    says which ones; it never imputes a value to make the model run.
+    When a measurement is missing this says which ones; it never imputes a value to
+    make the model run. A served prediction is stored in `predictions` with
+    `is_clinical_claim = false`.
     """
     reading = reading_for_user(conn, reading_id, user)
     triage = compute_triage(reading)
     model = model_status(reading)
+
+    prediction_id = None
+    if model["available"]:
+        with conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO predictions
+                       (reading_id, model_name, model_version, model_label, model_confidence,
+                        probabilities, triage_flags, is_clinical_claim, created_by)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, false, %s)
+                   RETURNING id""",
+                (
+                    reading["id"],
+                    model["name"],
+                    model["version"],
+                    model["label"],
+                    model["confidence"],
+                    Jsonb(model["probabilities"]),
+                    Jsonb(triage["flags"]),
+                    user["id"],
+                ),
+            )
+            prediction_id = str(cur.fetchone()["id"])
+
     audit(
         conn,
         action="prediction.requested",
         actor_user_id=str(user["id"]),
         entity_type="reading",
         entity_id=reading_id,
-        metadata={"model_available": model["available"], "reason": model["reason"]},
+        metadata={
+            "model_available": model["available"],
+            "reason": model["reason"],
+            "prediction_id": prediction_id,
+            "label": model.get("label"),
+        },
         ip=client_ip(request),
     )
     return {
         "reading_id": str(reading["id"]),
         "triage": triage,
         "model": model,
-        "prediction_id": None,
+        "prediction_id": prediction_id,
     }
 
 

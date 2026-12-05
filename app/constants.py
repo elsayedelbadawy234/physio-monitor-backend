@@ -5,6 +5,21 @@ MODEL_DISCLAIMER = (
     "used for clinical decisions."
 )
 
+MODEL_NAME = "physio-random-forest"
+MODEL_VERSION = "1.0.0"
+
+MODEL_METHOD = (
+    "RandomForestClassifier, 50 trees, max_depth 10, trained in the AI repository on the "
+    "synthetic 60,000-row dataset. The four alert flags are rebuilt from the measured values "
+    "in the encoding train.py used (NORMAL=1, ABNORMAL=0)."
+)
+
+MODEL_LABEL_MEANING = (
+    "The label the stored model assigns, in the vocabulary of the synthetic dataset it was "
+    "trained on. That dataset's labels were generated from the same five vital signs, so this "
+    "is a match to the training data, not a finding about the patient."
+)
+
 TRIAGE_BASIS = (
     "Threshold rules applied to the values that were actually measured. Not a diagnosis."
 )

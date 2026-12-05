@@ -1,0 +1,129 @@
+{
+  "holdout_accuracy": 0.956,
+  "balanced_accuracy": 0.9561,
+  "cross_validation_accuracy": 0.9554,
+  "cross_validation_std": 0.0013,
+  "majority_class_baseline_accuracy": 0.2028,
+  "holdout_rows": 12000,
+  "source_rows": 60000,
+  "classes": [
+    "Asthma",
+    "Diabetes Mellitus",
+    "Healthy",
+    "Heart Disease",
+    "Hypertension"
+  ],
+  "per_class": {
+    "Asthma": {
+      "precision": 0.9286,
+      "recall": 0.9356,
+      "f1": 0.9321,
+      "support": 2377
+    },
+    "Diabetes Mellitus": {
+      "precision": 0.9533,
+      "recall": 0.8972,
+      "f1": 0.9244,
+      "support": 2433
+    },
+    "Healthy": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "support": 2395
+    },
+    "Heart Disease": {
+      "precision": 0.9284,
+      "recall": 0.9954,
+      "f1": 0.9607,
+      "support": 2409
+    },
+    "Hypertension": {
+      "precision": 0.9722,
+      "recall": 0.9522,
+      "f1": 0.9621,
+      "support": 2386
+    }
+  },
+  "confusion_matrix": {
+    "order": [
+      "Asthma",
+      "Diabetes Mellitus",
+      "Healthy",
+      "Heart Disease",
+      "Hypertension"
+    ],
+    "rows_are": "true label",
+    "columns_are": "predicted label",
+    "values": [
+      [
+        2224,
+        101,
+        0,
+        32,
+        20
+      ],
+      [
+        163,
+        2183,
+        0,
+        42,
+        45
+      ],
+      [
+        0,
+        0,
+        2395,
+        0,
+        0
+      ],
+      [
+        8,
+        3,
+        0,
+        2398,
+        0
+      ],
+      [
+        0,
+        3,
+        0,
+        111,
+        2272
+      ]
+    ]
+  },
+  "confidence_reliability": [
+    {
+      "confidence_from": 0,
+      "confidence_to": 0.5,
+      "rows": 75,
+      "accuracy": 0.52
+    },
+    {
+      "confidence_from": 0.5,
+      "confidence_to": 0.7,
+      "rows": 854,
+      "accuracy": 0.6651
+    },
+    {
+      "confidence_from": 0.7,
+      "confidence_to": 0.85,
+      "rows": 1088,
+      "accuracy": 0.8594
+    },
+    {
+      "confidence_from": 0.85,
+      "confidence_to": 0.95,
+      "rows": 1973,
+      "accuracy": 0.9767
+    },
+    {
+      "confidence_from": 0.95,
+      "confidence_to": 1.0,
+      "rows": 8010,
+      "accuracy": 0.9991
+    }
+  ],
+  "note": "Measured on the stored model, stratified 80/20 split (seed 42) and 5-fold cross-validation, with a majority-class baseline for scale. Labels are synthetic and generated from the same vital signs, so this measures agreement with that data, not clinical validity."
+}

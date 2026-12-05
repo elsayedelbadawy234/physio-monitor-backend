@@ -165,21 +165,34 @@ POST /api/v1/readings/:id/predict
 }
 ```
 
-When all four measurements exist, v0.1.0 still returns no model output:
+When all inputs exist, the response serves the stored Random Forest:
 
 ```json
 "model": {
-  "available": false,
-  "reason": "not_served_in_v1",
+  "available": true,
+  "reason": "served_model_output",
   "missing_features": [],
-  "message": "All model inputs are present, but this milestone does not serve the Random Forest: it is trained on synthetic data and must not be shown as a diagnosis. The triage flags are threshold rules, not model output.",
+  "name": "physio-random-forest",
+  "version": "1.0.0",
+  "method": "RandomForestClassifier, 50 trees, max_depth 10, … (NORMAL=1, ABNORMAL=0)",
+  "label": "Healthy",
+  "confidence": 0.58,
+  "probabilities": { "Asthma": 0.02, "Diabetes Mellitus": 0.21, "Healthy": 0.58,
+                     "Heart Disease": 0.17, "Hypertension": 0.02 },
+  "label_meaning": "The label the stored model assigns, in the vocabulary of the synthetic dataset …",
+  "measured": { "holdout_accuracy": 0.956, "balanced_accuracy": 0.9559,
+                "cross_validation_accuracy": 0.9554, "cross_validation_std": 0.0013,
+                "majority_class_baseline_accuracy": 0.2028, "holdout_rows": 12000, … },
+  "not_a_diagnosis": true,
   "disclaimer": "Demo model trained on a synthetic dataset. …"
 }
 ```
 
-When the model is served (next milestone), the response gains `name`, `version`,
-`label`, `confidence` (the model's own `predict_proba` maximum) and
-`probabilities`, with the same disclaimer. `prediction_id` becomes a real id.
+`confidence` is the model's own `predict_proba` maximum. `prediction_id` is a real
+id and a row is written to `predictions` with `is_clinical_claim = false`. The four
+alert flags the model consumes are rebuilt from the measured values in the encoding
+`train.py` used (`NORMAL = 1`, `ABNORMAL = 0`); the old app used the opposite order,
+which is what returned "Diabetes Mellitus 50.7%" for a normal reading.
 
 Two decisions here matter more than the shape:
 

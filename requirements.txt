@@ -8,3 +8,9 @@ bcrypt==4.2.1
 python-dotenv==1.0.1
 pytest==8.3.4
 httpx==0.28.1
+# The stored Random Forest. Pinned because the pickle is version-sensitive.
+numpy==2.2.6
+scipy==1.15.3
+scikit-learn==1.7.2
+joblib==1.6.0
+

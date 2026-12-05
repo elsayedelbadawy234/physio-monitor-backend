@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends
 from psycopg import Connection
 
 from app.db import get_conn
+from app.services import model_boundary
 
 router = APIRouter(tags=["health"])
 
@@ -14,9 +15,16 @@ def health(conn: Connection = Depends(get_conn)):
             cur.execute("SELECT 1")
     except Exception:
         database = "down"
+    model = model_boundary.status()
     return {
         "status": "ok" if database == "up" else "degraded",
         "database": database,
-        "model_service": "not_served_in_v1",
+        "model_service": "served_model_output" if model["loaded"] else "unavailable",
+        "model": {
+            "name": model["name"],
+            "version": model["version"],
+            "loaded": model["loaded"],
+            "trees": model.get("trees"),
+        },
         "version": "0.1.0",
     }

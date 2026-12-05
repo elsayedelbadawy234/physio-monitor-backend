@@ -35,7 +35,8 @@ def test_health_reports_database_and_no_model_service(client):
     assert response.status_code == 200
     body = response.json()
     assert body["database"] == "up"
-    assert body["model_service"] == "not_served_in_v1"
+    assert body["model_service"] == "served_model_output"
+    assert body["model"]["loaded"] is True
 
 
 def test_login_rejects_wrong_password(client, db):
@@ -249,34 +250,103 @@ def test_predict_on_device_reading_reports_missing_features_and_no_label(client,
     assert body["prediction_id"] is None
     assert body["model"]["available"] is False
     assert body["model"]["reason"] == "incomplete_measurements"
-    assert body["model"]["missing_features"] == ["systolic_bp", "diastolic_bp", "temperature_c"]
+    assert body["model"]["missing_features"] == [
+        "systolic_bp",
+        "diastolic_bp",
+        "temperature_c",
+        "sensor_accuracy_pct",
+    ]
     assert body["model"]["disclaimer"]
     assert "label" not in body["model"]
     codes = [flag["code"] for flag in body["triage"]["flags"]]
     assert "low_spo2" in codes and "tachycardia" in codes
 
 
-def test_predict_on_complete_reading_still_returns_no_model_output(client, physio):
-    patient = create_patient(client, physio)
-    reading = client.post(
-        f"/api/v1/patients/{patient['id']}/readings",
-        headers=physio,
-        json={
-            "heart_rate": 76,
-            "spo2": 98,
-            "systolic_bp": 120,
-            "diastolic_bp": 80,
-            "temperature_c": 36.9,
-            "temperature_source": "external_thermometer",
-        },
-    ).json()
+def complete_reading(client, headers, **values):
+    patient = create_patient(client, headers)
+    payload = {
+        "heart_rate": 76,
+        "spo2": 98,
+        "systolic_bp": 120,
+        "diastolic_bp": 80,
+        "temperature_c": 36.9,
+        "temperature_source": "external_thermometer",
+        "sensor_accuracy_pct": 97,
+    }
+    payload.update(values)
+    response = client.post(
+        f"/api/v1/patients/{patient['id']}/readings", headers=headers, json=payload
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def test_predict_on_complete_reading_serves_the_stored_model(client, physio):
+    reading = complete_reading(client, physio)
 
     body = client.post(f"/api/v1/readings/{reading['id']}/predict", headers=physio).json()
+    model = body["model"]
+    assert model["available"] is True
+    assert model["reason"] == "served_model_output"
+    assert model["missing_features"] == []
+    assert model["name"] == "physio-random-forest"
+    assert model["version"]
+    assert model["label"] in model["probabilities"]
+    assert 0.0 < model["confidence"] <= 1.0
+    assert abs(sum(model["probabilities"].values()) - 1.0) < 0.01
+    assert model["not_a_diagnosis"] is True
+    assert model["disclaimer"]
+    assert model["measured"]["holdout_accuracy"] > model["measured"]["majority_class_baseline_accuracy"]
+    assert body["prediction_id"]
+
+    listed = client.get(f"/api/v1/readings/{reading['id']}/predictions", headers=physio).json()
+    assert listed["count"] == 1
+    assert listed["items"][0]["id"] == body["prediction_id"]
+    assert listed["items"][0]["is_clinical_claim"] is False
+
+
+def test_a_normal_reading_is_not_a_disease(client, physio):
+    """The regression this wiring fix exists for.
+
+    The old app built the four alert flags with normal=0 while train.py encoded
+    NORMAL=1, and this reading came back as "Diabetes Mellitus 50.7%".
+    """
+    reading = complete_reading(client, physio)
+    model = client.post(f"/api/v1/readings/{reading['id']}/predict", headers=physio).json()["model"]
+    assert model["label"] == "Healthy"
+    # 58% here, not 99%: 120/80 sits just outside the Healthy band in the synthetic
+    # data (110-119 / 70-79), so the forest is unsure. It is still not a disease.
+    assert model["confidence"] > 0.5
+
+
+def test_an_abnormal_reading_does_not_come_back_healthy(client, physio):
+    reading = complete_reading(client, physio, heart_rate=118, spo2=88, temperature_c=38.4)
+    model = client.post(f"/api/v1/readings/{reading['id']}/predict", headers=physio).json()["model"]
+    assert model["available"] is True
+    assert model["label"] != "Healthy"
+
+
+def test_alert_flags_use_the_encoding_the_model_was_trained_with():
+    from app.services import model_boundary
+
+    assert (model_boundary.ALERT_NORMAL, model_boundary.ALERT_ABNORMAL) == (1, 0)
+    normal = {"heart_rate": 76, "spo2": 98, "systolic_bp": 120, "diastolic_bp": 80, "temperature_c": 36.9}
+    assert model_boundary.alert_flags(normal) == [1, 1, 1, 1]
+    abnormal = {"heart_rate": 118, "spo2": 88, "systolic_bp": 150, "diastolic_bp": 95, "temperature_c": 38.4}
+    assert model_boundary.alert_flags(abnormal) == [0, 0, 0, 0]
+
+
+def test_predict_refuses_to_run_without_the_artefact(client, physio, monkeypatch):
+    from app.services import model_boundary
+
+    monkeypatch.setattr(model_boundary, "MODEL_FILE", model_boundary.DATA_DIR / "missing.pkl")
+    monkeypatch.setattr(model_boundary, "_loaded", None)
+    monkeypatch.setattr(model_boundary, "_failure", None)
+    reading = complete_reading(client, physio)
+    body = client.post(f"/api/v1/readings/{reading['id']}/predict", headers=physio).json()
     assert body["model"]["available"] is False
-    assert body["model"]["reason"] == "not_served_in_v1"
-    assert body["model"]["missing_features"] == []
-    listed = client.get(f"/api/v1/readings/{reading['id']}/predictions", headers=physio)
-    assert listed.json()["items"] == []
+    assert body["model"]["reason"] == "model_artifact_unavailable"
+    assert body["prediction_id"] is None
 
 
 def test_patient_cannot_request_a_prediction(client, db, physio, patient_user):

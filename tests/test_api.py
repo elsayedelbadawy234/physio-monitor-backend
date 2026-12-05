@@ -250,12 +250,11 @@ def test_predict_on_device_reading_reports_missing_features_and_no_label(client,
     assert body["prediction_id"] is None
     assert body["model"]["available"] is False
     assert body["model"]["reason"] == "incomplete_measurements"
-    assert body["model"]["missing_features"] == [
-        "systolic_bp",
-        "diastolic_bp",
-        "temperature_c",
-        "sensor_accuracy_pct",
-    ]
+    assert body["model"]["missing_features"] == ["systolic_bp", "diastolic_bp", "temperature_c"]
+    # The device does not report sensor accuracy, so that one input is filled and flagged.
+    flags = [item["flag"] for item in body["model"]["assumptions"]]
+    assert flags == ["sensor_accuracy_assumed"]
+    assert body["model"]["assumptions"][0]["field"] == "sensor_accuracy_pct"
     assert body["model"]["disclaimer"]
     assert "label" not in body["model"]
     codes = [flag["code"] for flag in body["triage"]["flags"]]
@@ -334,6 +333,42 @@ def test_alert_flags_use_the_encoding_the_model_was_trained_with():
     assert model_boundary.alert_flags(normal) == [1, 1, 1, 1]
     abnormal = {"heart_rate": 118, "spo2": 88, "systolic_bp": 150, "diastolic_bp": 95, "temperature_c": 38.4}
     assert model_boundary.alert_flags(abnormal) == [0, 0, 0, 0]
+
+
+def test_a_reading_without_sensor_accuracy_is_served_with_the_assumption_flagged(client, physio):
+    patient = create_patient(client, physio)
+    reading = client.post(
+        f"/api/v1/patients/{patient['id']}/readings",
+        headers=physio,
+        json={
+            "heart_rate": 76,
+            "spo2": 98,
+            "systolic_bp": 120,
+            "diastolic_bp": 80,
+            "temperature_c": 36.9,
+            "temperature_source": "external_thermometer",
+        },
+    ).json()
+
+    model = client.post(f"/api/v1/readings/{reading['id']}/predict", headers=physio).json()["model"]
+    assert model["available"] is True
+    assert model["label"] == "Healthy"
+    assert model["assumptions"] == [
+        {
+            "field": "sensor_accuracy_pct",
+            "value": 93.0,
+            "reason": model["assumptions"][0]["reason"],
+            "flag": "sensor_accuracy_assumed",
+        }
+    ]
+    assert "median" in model["assumptions"][0]["reason"]
+
+
+def test_a_supplied_sensor_accuracy_is_used_and_not_flagged(client, physio):
+    reading = complete_reading(client, physio, sensor_accuracy_pct=88)
+    model = client.post(f"/api/v1/readings/{reading['id']}/predict", headers=physio).json()["model"]
+    assert model["available"] is True
+    assert model["assumptions"] == []
 
 
 def test_predict_refuses_to_run_without_the_artefact(client, physio, monkeypatch):

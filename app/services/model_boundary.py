@@ -30,7 +30,14 @@ import json
 from pathlib import Path
 from typing import Any, Optional
 
-from app.constants import MODEL_DISCLAIMER, MODEL_LABEL_MEANING, MODEL_METHOD, MODEL_NAME, MODEL_VERSION
+from app.constants import (
+    MODEL_DISCLAIMER,
+    MODEL_LABEL_MEANING,
+    MODEL_METHOD,
+    MODEL_NAME,
+    MODEL_VERSION,
+    QUALITY,
+)
 
 FEATURE_ORDER = [
     "heart_rate",
@@ -60,6 +67,17 @@ SPO2_NORMAL_MIN = 95.0
 BP_NORMAL_MAX = (140.0, 90.0)
 TEMP_NORMAL_MAX = 37.5
 
+# The ESP32 + MAX30102 does not report a sensor-accuracy figure, but the model was
+# trained with one. Refusing every device reading would leave the AI panel empty on
+# exactly the readings the device produces, so the one missing feature is filled
+# with the median of the training data's Data Accuracy column (93.0; the column
+# spans 85-100, mean 92.51) and every response says so in `assumptions`.
+SENSOR_ACCURACY_ASSUMED = 93.0
+SENSOR_ACCURACY_ASSUMED_REASON = (
+    "The device does not report sensor accuracy. 93.0 is the median of the training "
+    "data's Data Accuracy column (range 85-100, mean 92.51)."
+)
+
 DATA_DIR = Path(__file__).resolve().parent / "data"
 MODEL_FILE = DATA_DIR / "physio_monitor_rf_optimized.pkl"
 SCALER_FILE = DATA_DIR / "feature_scaler.pkl"
@@ -71,8 +89,27 @@ _failure: Optional[str] = None
 
 
 def required_features() -> tuple[str, ...]:
-    """The measurements a reading has to carry. Everything else is computed."""
-    return ("heart_rate", "spo2", "systolic_bp", "diastolic_bp", "temperature_c", "sensor_accuracy_pct")
+    """The measurements a reading has to carry. Everything else is computed or assumed."""
+    return ("heart_rate", "spo2", "systolic_bp", "diastolic_bp", "temperature_c")
+
+
+def assumptions(reading: dict[str, Any]) -> list[dict[str, Any]]:
+    """Inputs that were filled rather than measured. Empty when nothing was filled."""
+    if _number(reading.get("sensor_accuracy_pct")) is not None:
+        return []
+    return [
+        {
+            "field": "sensor_accuracy_pct",
+            "value": SENSOR_ACCURACY_ASSUMED,
+            "reason": SENSOR_ACCURACY_ASSUMED_REASON,
+            "flag": QUALITY["sensor_accuracy_assumed"],
+        }
+    ]
+
+
+def sensor_accuracy(reading: dict[str, Any]) -> float:
+    value = _number(reading.get("sensor_accuracy_pct"))
+    return SENSOR_ACCURACY_ASSUMED if value is None else value
 
 
 def missing_features(reading: dict[str, Any]) -> list[str]:
@@ -103,7 +140,7 @@ def build_features(reading: dict[str, Any]) -> list[float]:
         _number(reading["diastolic_bp"]),
         _number(reading["temperature_c"]),
         float(fall),
-        _number(reading["sensor_accuracy_pct"]),
+        sensor_accuracy(reading),
         *[float(flag) for flag in alert_flags(reading)],
     ]
 
@@ -158,10 +195,10 @@ def model_status(reading: dict[str, Any]) -> dict[str, Any]:
             "reason": "incomplete_measurements",
             "missing_features": missing,
             "message": (
-                "The model needs heart rate, SpO2, blood pressure, temperature and the sensor "
-                "accuracy the device reported. Missing values are not filled with defaults, so "
-                "no prediction is produced."
+                "The model needs heart rate, SpO2, blood pressure and temperature. Missing "
+                "values are not filled with defaults, so no prediction is produced."
             ),
+            "assumptions": assumptions(reading),
             "disclaimer": MODEL_DISCLAIMER,
         }
 
@@ -176,6 +213,7 @@ def model_status(reading: dict[str, Any]) -> dict[str, Any]:
                 "prediction is produced. This is a deployment problem, not a data problem."
             ),
             "detail": _failure,
+            "assumptions": assumptions(reading),
             "disclaimer": MODEL_DISCLAIMER,
         }
 
@@ -198,6 +236,7 @@ def model_status(reading: dict[str, Any]) -> dict[str, Any]:
         "confidence": round(float(probabilities[best]), 4),
         "probabilities": {name: round(float(probabilities[i]), 4) for i, name in enumerate(classes)},
         "label_meaning": MODEL_LABEL_MEANING,
+        "assumptions": assumptions(reading),
         "measured": measured(),
         "not_a_diagnosis": True,
         "disclaimer": MODEL_DISCLAIMER,

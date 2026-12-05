@@ -28,6 +28,7 @@ QUALITY = {
     "blood_pressure_not_measured": "blood_pressure_not_measured",
     "temperature_not_measured": "temperature_not_measured",
     "sensor_accuracy_missing": "sensor_accuracy_missing",
+    "sensor_accuracy_assumed": "sensor_accuracy_assumed",
     "finger_not_detected": "finger_not_detected",
     "fall_reported": "fall_reported",
     "synthetic_data": "synthetic_data",

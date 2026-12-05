@@ -23,7 +23,9 @@ Read `docs/data-model.md`, `docs/api-contract.md` and `docs/hardware.md` next.
 4. **The model is served, and labelled as what it is.** `POST /readings/{id}/predict`
    returns the threshold flags plus the stored Random Forest's output, with
    `not_a_diagnosis: true`, the measured accuracy beside it, and no label when a
-   measurement is missing. It never imputes values to make the model run.
+   measurement is missing. It never imputes values to make the model run; the one
+   input the device cannot supply (sensor accuracy) is filled with the dataset
+   median and listed in `model.assumptions` with the flag `sensor_accuracy_assumed`.
 5. **Reports contain no model output** and carry a disclaimer saying so.
 6. **No ECG.** There is no ECG sensor and no ECG endpoint.
 

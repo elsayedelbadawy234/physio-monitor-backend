@@ -180,6 +180,11 @@ When all inputs exist, the response serves the stored Random Forest:
   "probabilities": { "Asthma": 0.02, "Diabetes Mellitus": 0.21, "Healthy": 0.58,
                      "Heart Disease": 0.17, "Hypertension": 0.02 },
   "label_meaning": "The label the stored model assigns, in the vocabulary of the synthetic dataset …",
+  "assumptions": [
+    { "field": "sensor_accuracy_pct", "value": 93.0,
+      "reason": "The device does not report sensor accuracy. 93.0 is the median of the training data's Data Accuracy column (range 85-100, mean 92.51).",
+      "flag": "sensor_accuracy_assumed" }
+  ],
   "measured": { "holdout_accuracy": 0.956, "balanced_accuracy": 0.9559,
                 "cross_validation_accuracy": 0.9554, "cross_validation_std": 0.0013,
                 "majority_class_baseline_accuracy": 0.2028, "holdout_rows": 12000, … },
@@ -196,9 +201,15 @@ which is what returned "Diabetes Mellitus 50.7%" for a normal reading.
 
 Two decisions here matter more than the shape:
 
-* **The model is not run on incomplete data.** It needs 11 features. If BP or
-  temperature is missing, the API says so and returns `prediction_id: null`
-  instead of imputing 120/80 and 36.8 — which is exactly what the old app did.
+* **The model is not run on incomplete data.** It needs 11 features. If heart
+  rate, SpO2, BP or temperature is missing, the API says so and returns
+  `prediction_id: null` instead of imputing 120/80 and 36.8 — which is exactly
+  what the old app did.
+* **One input may be assumed, and never silently.** The ESP32 does not report
+  sensor accuracy, so when a reading has none, `sensor_accuracy_pct` is filled with
+  the training data's median (93.0), the quality flag `sensor_accuracy_assumed` is
+  set, and the `model.assumptions` list says which field was filled, with what
+  value and why. A value supplied by the caller is always used and never flagged.
 * **No invented confidence.** `confidence` is the model's own max probability
   (`model.predict_proba`), never a number derived from thresholds. The old
   Streamlit app reported "91–98%" by computing a formula over the heart rate and

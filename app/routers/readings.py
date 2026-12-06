@@ -209,6 +209,39 @@ def predict(
     }
 
 
+@router.post("/predict")
+def predict_from_values(
+    payload: ManualReadingIn,
+    request: Request,
+    user: dict = Depends(require_roles("admin", "physio")),
+    conn: Connection = Depends(get_conn),
+):
+    """Run triage and the stored model on values typed into a form.
+
+    Nothing is stored: the Manual Predictor screen is a sandbox, so it gets the
+    model's answer without creating a reading for any patient. The response is
+    the same `triage` + `model` pair `/readings/{id}/predict` returns.
+    """
+    values = payload.model_dump()
+    triage = compute_triage(values)
+    model = model_status(values)
+    audit(
+        conn,
+        action="prediction.requested",
+        actor_user_id=str(user["id"]),
+        entity_type="prediction",
+        entity_id=None,
+        metadata={
+            "source": "stateless_form",
+            "model_available": model["available"],
+            "reason": model["reason"],
+            "label": model.get("label"),
+        },
+        ip=client_ip(request),
+    )
+    return {"triage": triage, "model": model}
+
+
 @router.get("/readings/{reading_id}/predictions")
 def list_predictions(
     reading_id: str,

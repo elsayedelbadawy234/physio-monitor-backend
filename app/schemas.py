@@ -1,10 +1,11 @@
 """Request models. Response shapes are plain dicts built next to the SQL that reads them."""
+import re
 from datetime import datetime
 from typing import Literal, Optional
 
 from typing import Annotated
 
-from pydantic import BaseModel, Field, StringConstraints, model_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 
 # Deliberately not EmailStr: this deployment uses internal domains such as
 # physio.local, which strict deliverability checks reject. Format only.
@@ -17,6 +18,21 @@ TemperatureSource = Literal["external_thermometer", "device_sensor_die"]
 class LoginIn(BaseModel):
     email: Email
     password: str = Field(min_length=1)
+
+
+class RegisterIn(BaseModel):
+    """A clinician creating their own account from the register page."""
+
+    full_name: str = Field(min_length=2, max_length=120)
+    email: Email
+    password: str = Field(min_length=8)
+
+    @field_validator("password")
+    @classmethod
+    def check_password(cls, value: str) -> str:
+        if not re.search(r"[A-Za-z]", value) or not re.search(r"\d", value):
+            raise ValueError("Include at least one letter and one number.")
+        return value
 
 
 class ChangePasswordIn(BaseModel):

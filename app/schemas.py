@@ -175,3 +175,27 @@ class ReportCreateIn(BaseModel):
     period_start: Optional[datetime] = None
     period_end: Optional[datetime] = None
     notes: Optional[str] = Field(default=None, max_length=4000)
+    # Off by default: the report lists measured values and threshold flags only.
+    include_model_output: bool = False
+
+
+class ReadingCompletionIn(BaseModel):
+    """Blood pressure and temperature a clinician adds to a device reading."""
+
+    systolic_bp: int = Field(ge=50, le=300)
+    diastolic_bp: int = Field(ge=20, le=200)
+    temperature_c: Optional[float] = Field(default=None, ge=30, le=45)
+    temperature_source: Optional[TemperatureSource] = None
+    notes: Optional[str] = Field(default=None, max_length=2000)
+
+    @model_validator(mode="after")
+    def check_temperature(self):
+        if self.temperature_c is not None and self.temperature_source is None:
+            raise ValueError(
+                "temperature_c needs temperature_source so the value is not mistaken for a device measurement"
+            )
+        return self
+
+
+class AgentRunIn(BaseModel):
+    session_id: Optional[str] = None

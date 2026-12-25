@@ -8,6 +8,7 @@ from app.deps import client_ip, require_roles, session_json
 from app.errors import not_found
 from app.schemas import SessionCreateIn, SessionUpdateIn
 from app.services.access import get_patient_for_user, get_patient_or_404
+from app.services.agent import run_agent
 from app.services.audit import audit
 from app.services.reports import create_report, report_json
 
@@ -70,6 +71,12 @@ def update_session(
     user: dict = Depends(require_roles("admin", "physio")),
     conn: Connection = Depends(get_conn),
 ):
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM sessions WHERE id = %s", (session_id,))
+        previous = cur.fetchone()
+    if previous is None:
+        raise not_found("Session not found")
+
     sets, params = [], []
     for field in ("ended_at", "exercise", "reps", "pain_score", "notes"):
         if field in payload.model_fields_set:
@@ -93,7 +100,26 @@ def update_session(
         metadata={"fields": sorted(payload.model_fields_set)},
         ip=client_ip(request),
     )
-    return session_json(row)
+    result = session_json(row)
+    # Closing a session is the trigger the agent was designed around: it reviews
+    # what the session and the readings around it amount to and drafts what follows.
+    closing = (
+        "ended_at" in payload.model_fields_set
+        and payload.ended_at is not None
+        and previous["ended_at"] is None
+    )
+    if closing:
+        agent_run = run_agent(
+            conn,
+            patient_id=str(row["patient_id"]),
+            trigger="session_close",
+            session_id=str(row["id"]),
+            user=user,
+            ip=client_ip(request),
+        )
+        result["agent_run"] = agent_run
+        result["agent_run_id"] = agent_run["id"]
+    return result
 
 
 @router.post("/{session_id}/report", status_code=201)

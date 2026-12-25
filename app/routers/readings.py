@@ -7,13 +7,17 @@ from psycopg.types.json import Jsonb
 
 from app.db import get_conn
 from app.deps import client_ip, pagination, require_roles
-from app.domain.readings import build_quality_flags, serialize_reading
+from app.domain.readings import build_quality_flags, merge_completion, serialize_reading
 from app.domain.triage import compute_triage
 from app.errors import not_found
-from app.schemas import ManualReadingIn
+from app.schemas import ManualReadingIn, ReadingCompletionIn
 from app.services.access import get_patient_for_user, get_patient_or_404
 from app.services.audit import audit
+from app.services.agent import run_agent
 from app.services.model_boundary import model_status
+from app.services.reading_completions import load_for as load_completions
+from app.services.reading_completions import record as record_completion
+from app.services.reading_completions import serialize_many as serialize_readings
 
 router = APIRouter(tags=["readings"])
 
@@ -57,7 +61,7 @@ def list_readings(
         )
         rows = cur.fetchall()
     return {
-        "items": [serialize_reading(row) for row in rows],
+        "items": serialize_readings(conn, rows),
         "count": len(rows),
         "limit": page["limit"],
         "offset": page["offset"],
@@ -78,7 +82,10 @@ def latest_reading(
             (patient["id"],),
         )
         row = cur.fetchone()
-    return {"reading": serialize_reading(row) if row else None}
+    if row is None:
+        return {"reading": None}
+    completion = load_completions(conn, [row["id"]]).get(str(row["id"]))
+    return {"reading": serialize_reading(row, completion)}
 
 
 @router.post("/patients/{patient_id}/readings", status_code=201)
@@ -139,13 +146,43 @@ def create_manual_reading(
     return serialize_reading(row)
 
 
+@router.post("/readings/{reading_id}/completion", status_code=201)
+def complete_reading(
+    reading_id: str,
+    payload: ReadingCompletionIn,
+    request: Request,
+    user: dict = Depends(require_roles("admin", "physio")),
+    conn: Connection = Depends(get_conn),
+):
+    """Add a cuff reading and a thermometer reading to a device reading.
+
+    The reading itself is not modified: the completion is stored beside it, and the
+    agent runs on the completed values so the served model has all of its inputs.
+    """
+    reading = reading_for_user(conn, reading_id, user)
+    completion = record_completion(conn, reading=reading, payload=payload, user=user, ip=client_ip(request))
+    agent_run = run_agent(
+        conn,
+        patient_id=str(reading["patient_id"]),
+        trigger="reading_completed",
+        user=user,
+        ip=client_ip(request),
+    )
+    return {
+        "reading": serialize_reading(reading, completion),
+        "agent_run": agent_run,
+    }
+
+
 @router.get("/readings/{reading_id}")
 def read_reading(
     reading_id: str,
     user: dict = Depends(require_roles("admin", "physio", "patient")),
     conn: Connection = Depends(get_conn),
 ):
-    return serialize_reading(reading_for_user(conn, reading_id, user))
+    reading = reading_for_user(conn, reading_id, user)
+    completion = load_completions(conn, [reading["id"]]).get(str(reading["id"]))
+    return serialize_reading(reading, completion)
 
 
 @router.post("/readings/{reading_id}/predict")
@@ -162,6 +199,8 @@ def predict(
     `is_clinical_claim = false`.
     """
     reading = reading_for_user(conn, reading_id, user)
+    completion = load_completions(conn, [reading["id"]]).get(str(reading["id"]))
+    reading = merge_completion(reading, completion)
     triage = compute_triage(reading)
     model = model_status(reading)
 

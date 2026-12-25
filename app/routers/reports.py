@@ -27,6 +27,7 @@ def generate_report(
         notes=payload.notes,
         user=user,
         ip=client_ip(request),
+        include_model_output=payload.include_model_output,
     )
     return report_json(row)
 

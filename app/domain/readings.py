@@ -13,6 +13,17 @@ NUMERIC_FIELDS = (
     "sensor_accuracy_pct",
 )
 
+# Values a clinician may add to a device reading after the fact.
+COMPLETION_FIELDS = ("systolic_bp", "diastolic_bp", "temperature_c", "temperature_source")
+
+# The flags that a completion makes untrue: the value is present now, it was just
+# not the device that measured it.
+FLAGS_CLEARED_BY_COMPLETION = (
+    QUALITY["blood_pressure_not_measured"],
+    QUALITY["temperature_not_measured"],
+)
+FLAG_COMPLETED = "values_completed_by_hand"
+
 
 def build_quality_flags(values: dict[str, Any], source: str) -> list[str]:
     flags: set[str] = set()
@@ -34,9 +45,65 @@ def build_quality_flags(values: dict[str, Any], source: str) -> list[str]:
     return sorted(flags)
 
 
-def serialize_reading(row: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+def completion_json(completion: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    if completion is None:
+        return None
+    return {
+        "systolic_bp": num(completion.get("systolic_bp")),
+        "diastolic_bp": num(completion.get("diastolic_bp")),
+        "temperature_c": num(completion.get("temperature_c")),
+        "temperature_source": completion.get("temperature_source"),
+        "notes": completion.get("notes"),
+        "entered_at": completion.get("created_at"),
+    }
+
+
+def merge_completion(reading: dict[str, Any], completion: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """The reading with a clinician's completion filled in.
+
+    A measured value is never overwritten: a completion only fills fields the
+    reading left empty.
+    """
+    merged = dict(reading)
+    if not completion:
+        return merged
+    for field in COMPLETION_FIELDS:
+        if merged.get(field) is None and completion.get(field) is not None:
+            merged[field] = completion[field]
+    return merged
+
+
+def completed_fields(reading: dict[str, Any], completion: Optional[dict[str, Any]]) -> list[str]:
+    if not completion:
+        return []
+    return [
+        field
+        for field in ("systolic_bp", "diastolic_bp", "temperature_c")
+        if reading.get(field) is None and completion.get(field) is not None
+    ]
+
+
+def serialize_reading(
+    row: Optional[dict[str, Any]], completion: Optional[dict[str, Any]] = None
+) -> Optional[dict[str, Any]]:
     if row is None:
         return None
+    stored_flags = list(row.get("quality_flags") or [])
+    added = completed_fields(row, completion)
+    flags = [flag for flag in stored_flags if flag not in FLAGS_CLEARED_BY_COMPLETION] if added else stored_flags
+    if added and FLAG_COMPLETED not in flags:
+        flags = sorted([*flags, FLAG_COMPLETED])
+
+    merged = merge_completion(
+        {
+            "systolic_bp": row.get("systolic_bp"),
+            "diastolic_bp": row.get("diastolic_bp"),
+            "temperature_c": row.get("temperature_c"),
+            "temperature_source": row.get("temperature_source"),
+        },
+        completion,
+    )
+
     reading = {
         "id": str(row["id"]),
         "patient_id": str(row["patient_id"]),
@@ -47,15 +114,17 @@ def serialize_reading(row: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]
         "received_at": row["received_at"],
         "heart_rate": num(row.get("heart_rate")),
         "spo2": num(row.get("spo2")),
-        "systolic_bp": num(row.get("systolic_bp")),
-        "diastolic_bp": num(row.get("diastolic_bp")),
-        "temperature_c": num(row.get("temperature_c")),
-        "temperature_source": row.get("temperature_source"),
+        "systolic_bp": num(merged.get("systolic_bp")),
+        "diastolic_bp": num(merged.get("diastolic_bp")),
+        "temperature_c": num(merged.get("temperature_c")),
+        "temperature_source": merged.get("temperature_source"),
         "sensor_accuracy_pct": num(row.get("sensor_accuracy_pct")),
         "fall_detected": row.get("fall_detected"),
         "finger_detected": row.get("finger_detected"),
-        "quality_flags": list(row.get("quality_flags") or []),
+        "quality_flags": flags,
         "is_synthetic": row.get("is_synthetic"),
+        "completion": completion_json(completion),
+        "values_completed_by_hand": added,
     }
     triage = compute_triage(reading)
     reading["triage"] = triage

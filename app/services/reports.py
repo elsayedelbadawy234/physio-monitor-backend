@@ -12,10 +12,12 @@ from uuid import UUID
 from psycopg import Connection
 from psycopg.types.json import Jsonb
 
-from app.constants import REPORT_DISCLAIMER, TRIAGE_BASIS
+from app.constants import MODEL_DISCLAIMER, REPORT_DISCLAIMER, TRIAGE_BASIS
 from app.deps import session_json
-from app.domain.readings import num, serialize_reading
+from app.domain.readings import merge_completion, num, serialize_reading
 from app.domain.triage import compute_triage, not_measured
+from app.services.model_boundary import model_status
+from app.services.reading_completions import load_for as load_completions
 from app.errors import not_found
 from app.services.access import get_patient_or_404
 from app.services.audit import audit
@@ -30,6 +32,7 @@ def build_report_summary(
     period_end: datetime,
     notes: Optional[str] = None,
     basis: str = "explicit_period",
+    include_model_output: bool = False,
 ) -> dict[str, Any]:
     with conn.cursor() as cur:
         cur.execute(
@@ -47,18 +50,20 @@ def build_report_summary(
         )
         sessions = cur.fetchall()
 
+    completions = load_completions(conn, [row["id"] for row in readings])
     flag_counts: dict[str, int] = {}
     measured = {"heart_rate": 0, "spo2": 0, "blood_pressure": 0, "temperature": 0}
     stats: dict[str, dict[str, float]] = {}
 
     for reading in readings:
+        completed = merge_completion(reading, completions.get(str(reading["id"])))
         values = {
-            "heart_rate": num(reading.get("heart_rate")),
-            "spo2": num(reading.get("spo2")),
-            "systolic_bp": num(reading.get("systolic_bp")),
-            "diastolic_bp": num(reading.get("diastolic_bp")),
-            "temperature_c": num(reading.get("temperature_c")),
-            "fall_detected": reading.get("fall_detected"),
+            "heart_rate": num(completed.get("heart_rate")),
+            "spo2": num(completed.get("spo2")),
+            "systolic_bp": num(completed.get("systolic_bp")),
+            "diastolic_bp": num(completed.get("diastolic_bp")),
+            "temperature_c": num(completed.get("temperature_c")),
+            "fall_detected": completed.get("fall_detected"),
         }
         for flag in compute_triage(values)["flags"]:
             flag_counts[flag["code"]] = flag_counts.get(flag["code"], 0) + 1
@@ -104,7 +109,10 @@ def build_report_summary(
             "last_recorded_at": readings[-1]["recorded_at"] if total else None,
             "measurement_coverage": coverage,
             "summary_stats": stats,
-            "series": [serialize_reading(reading) for reading in readings],
+            "series": [
+                serialize_reading(reading, completions.get(str(reading["id"])))
+                for reading in readings
+            ],
         },
         "sessions": [session_json(row) for row in sessions],
         "triage_summary": {"flag_counts": flag_counts, "basis": TRIAGE_BASIS},
@@ -118,8 +126,48 @@ def build_report_summary(
             "synthetic_data_present": any(row.get("is_synthetic") for row in readings),
         },
         "clinician_notes": notes,
-        "model_output_included": False,
+        "model_output_included": include_model_output,
+        "model_appendix": _model_appendix(readings, completions) if include_model_output else None,
         "disclaimer": REPORT_DISCLAIMER,
+    }
+
+
+def _model_appendix(
+    readings: list[dict[str, Any]], completions: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    """The served model's output per reading, only when the report asks for it.
+
+    It is an appendix on purpose: the report body stays a record of what was
+    measured. Every entry carries the model's own disclaimer, and a reading the
+    model cannot score is listed as not scored rather than filled in.
+    """
+    items = []
+    for reading in readings:
+        merged = merge_completion(reading, completions.get(str(reading["id"])))
+        status = model_status(merged)
+        items.append(
+            {
+                "reading_id": str(reading["id"]),
+                "recorded_at": reading["recorded_at"],
+                "scored": bool(status.get("available")),
+                "label": status.get("label"),
+                "confidence": status.get("confidence"),
+                "reason": status.get("reason"),
+                "missing_features": status.get("missing_features") or [],
+            }
+        )
+    scored = sum(1 for item in items if item["scored"])
+    return {
+        "included": True,
+        "scored_readings": scored,
+        "readings": len(items),
+        "note": MODEL_DISCLAIMER,
+        "label_meaning": (
+            "The label is what the stored model assigns in the vocabulary of the synthetic "
+            "dataset it was trained on. Its labels were generated from the same vital signs, "
+            "so this is a match to the training data, not a finding about the patient."
+        ),
+        "items": items,
     }
 
 
@@ -133,6 +181,7 @@ def create_report(
     notes: Optional[str],
     user: dict[str, Any],
     ip: Optional[str] = None,
+    include_model_output: bool = False,
 ) -> dict[str, Any]:
     patient = get_patient_or_404(conn, patient_id)
     session = None
@@ -169,6 +218,7 @@ def create_report(
         period_end=end,
         notes=notes,
         basis=basis,
+        include_model_output=include_model_output,
     )
     with conn.cursor() as cur:
         cur.execute(
@@ -183,7 +233,11 @@ def create_report(
         actor_user_id=str(user["id"]),
         entity_type="report",
         entity_id=str(row["id"]),
-        metadata={"patient_id": str(patient_id), "session_id": str(session_id) if session_id else None},
+        metadata={
+            "patient_id": str(patient_id),
+            "session_id": str(session_id) if session_id else None,
+            "include_model_output": include_model_output,
+        },
         ip=ip,
     )
     return row

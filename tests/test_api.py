@@ -512,3 +512,191 @@ def test_change_and_audit_commit_or_roll_back_together(client, db):
     assert db.execute(
         "SELECT count(*) AS n FROM audit_log WHERE action = 'test.rolled_back'"
     ).fetchone()["n"] == 0
+
+
+# --------------------------------------------------------------- completions
+
+def complete(client, headers, reading_id, **payload):
+    body = {"systolic_bp": 128, "diastolic_bp": 82, "temperature_c": 36.9,
+            "temperature_source": "external_thermometer", **payload}
+    return client.post(f"/api/v1/readings/{reading_id}/completion", headers=headers, json=body)
+
+
+def test_completion_fills_blood_pressure_and_temperature_without_rewriting_the_reading(client, db, physio):
+    patient = create_patient(client, physio)
+    key = create_device(db, patient["id"])
+    created = device_post(client, key, heart_rate=78.0, spo2=97.0, finger_detected=True).json()
+    reading_id = created["reading_id"]
+
+    response = complete(client, physio, reading_id)
+    assert response.status_code == 201, response.text
+    reading = response.json()["reading"]
+    assert reading["systolic_bp"] == 128
+    assert reading["diastolic_bp"] == 82
+    assert reading["temperature_c"] == 36.9
+    assert reading["completion"]["systolic_bp"] == 128
+    assert set(reading["values_completed_by_hand"]) == {"systolic_bp", "diastolic_bp", "temperature_c"}
+    assert "blood_pressure_not_measured" not in reading["quality_flags"]
+    assert "values_completed_by_hand" in reading["quality_flags"]
+
+    stored = db.execute("SELECT systolic_bp, temperature_c FROM readings WHERE id = %s", (reading_id,)).fetchone()
+    assert stored["systolic_bp"] is None
+    assert stored["temperature_c"] is None
+
+
+def test_a_second_completion_is_refused(client, db, physio):
+    patient = create_patient(client, physio)
+    key = create_device(db, patient["id"])
+    reading_id = device_post(client, key, heart_rate=78.0, spo2=97.0, finger_detected=True).json()["reading_id"]
+    assert complete(client, physio, reading_id).status_code == 201
+    second = complete(client, physio, reading_id, systolic_bp=130)
+    assert second.status_code == 409
+    assert second.json()["error"]["code"] == "conflict"
+
+
+def test_completion_needs_a_temperature_source(client, db, physio):
+    patient = create_patient(client, physio)
+    key = create_device(db, patient["id"])
+    reading_id = device_post(client, key, heart_rate=78.0, spo2=97.0, finger_detected=True).json()["reading_id"]
+    response = client.post(
+        f"/api/v1/readings/{reading_id}/completion",
+        headers=physio,
+        json={"systolic_bp": 128, "diastolic_bp": 82, "temperature_c": 36.9},
+    )
+    assert response.status_code == 422
+
+
+def test_completed_reading_lets_the_model_run(client, db, physio):
+    patient = create_patient(client, physio)
+    key = create_device(db, patient["id"])
+    reading_id = device_post(client, key, heart_rate=78.0, spo2=97.0, finger_detected=True).json()["reading_id"]
+    before = client.post(f"/api/v1/readings/{reading_id}/predict", headers=physio)
+    assert before.json()["model"]["available"] is False
+    complete(client, physio, reading_id)
+    after = client.post(f"/api/v1/readings/{reading_id}/predict", headers=physio)
+    assert after.json()["model"]["available"] is True
+
+
+# --------------------------------------------------------------- agent runs
+
+def agent_run(client, headers, patient_id, **extra):
+    response = client.post(f"/api/v1/patients/{patient_id}/agent/runs", headers=headers, json=extra)
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def test_agent_run_records_its_steps_and_drafts_proposals(client, db, physio):
+    patient = create_patient(client, physio)
+    key = create_device(db, patient["id"])
+    device_post(client, key, heart_rate=78.0, spo2=97.0, finger_detected=True)
+
+    run = agent_run(client, physio, patient["id"])
+    assert run["status"] == "completed"
+    tools = [step["tool"] for step in run["steps"]]
+    assert tools[:4] == ["patient_profile", "readings_history", "sessions_history", "threshold_rules"]
+    assert "compare_history" in tools
+    assert run["findings"]
+    kinds = {proposal["kind"] for proposal in run["proposals"]}
+    assert {"session_plan", "report_draft"} <= kinds
+    assert all(proposal["status"] == "pending" for proposal in run["proposals"])
+
+
+def test_agent_without_readings_proposes_a_reading_and_does_not_invent_one(client, physio):
+    patient = create_patient(client, physio)
+    run = agent_run(client, physio, patient["id"])
+    assert run["findings"][0]["code"] == "no_recent_data"
+    assert run["metrics"]["readings_reviewed"] == 0
+    assert run["metrics"]["model"]["available"] is False
+
+
+def test_completing_a_reading_runs_the_agent(client, db, physio):
+    patient = create_patient(client, physio)
+    key = create_device(db, patient["id"])
+    reading_id = device_post(client, key, heart_rate=78.0, spo2=97.0, finger_detected=True).json()["reading_id"]
+    body = complete(client, physio, reading_id).json()
+    assert body["agent_run"]["trigger"] == "reading_completed"
+    assert body["agent_run"]["metrics"]["model"]["available"] is True
+
+
+def test_closing_a_session_runs_the_agent(client, db, physio):
+    patient = create_patient(client, physio)
+    session = client.post("/api/v1/sessions", headers=physio, json={"patient_id": patient["id"], "exercise": "knee"}).json()
+    closed = client.patch(
+        f"/api/v1/sessions/{session['id']}",
+        headers=physio,
+        json={"ended_at": "2026-12-25T10:00:00Z", "reps": 22, "pain_score": 3},
+    )
+    assert closed.status_code == 200, closed.text
+    assert closed.json()["agent_run"]["trigger"] == "session_close"
+    listed = client.get(f"/api/v1/patients/{patient['id']}/agent/runs", headers=physio).json()
+    assert listed["count"] == 1
+
+
+def test_approving_a_report_draft_generates_the_report(client, db, physio):
+    patient = create_patient(client, physio)
+    key = create_device(db, patient["id"])
+    device_post(client, key, heart_rate=78.0, spo2=97.0, finger_detected=True)
+    run = agent_run(client, physio, patient["id"])
+    draft = next(proposal for proposal in run["proposals"] if proposal["kind"] == "report_draft")
+
+    approved = client.post(f"/api/v1/agent/proposals/{draft['id']}/approve", headers=physio)
+    assert approved.status_code == 200, approved.text
+    body = approved.json()
+    assert body["status"] == "approved"
+    assert body["report_id"]
+    report = client.get(f"/api/v1/reports/{body['report_id']}", headers=physio)
+    assert report.status_code == 200
+    assert report.json()["summary"]["model_output_included"] is False
+
+    again = client.post(f"/api/v1/agent/proposals/{draft['id']}/approve", headers=physio)
+    assert again.status_code == 409
+
+
+def test_dismissing_a_proposal_keeps_the_decision(client, physio):
+    patient = create_patient(client, physio)
+    run = agent_run(client, physio, patient["id"])
+    proposal = run["proposals"][0]
+    dismissed = client.post(f"/api/v1/agent/proposals/{proposal['id']}/dismiss", headers=physio)
+    assert dismissed.status_code == 200
+    assert dismissed.json()["status"] == "dismissed"
+
+
+def test_patient_role_cannot_run_the_agent(client, db, physio, patient_user):
+    own = create_patient(client, physio, "Own Patient", user_id=str(patient_user["id"]))
+    token = login(client, "patient@test.local", "Patient12345!")
+    assert client.post(f"/api/v1/patients/{own['id']}/agent/runs", headers=auth(token), json={}).status_code == 403
+
+
+# ------------------------------------------------------- report model appendix
+
+def test_report_includes_the_model_appendix_only_when_asked(client, db, physio):
+    patient = create_patient(client, physio)
+    key = create_device(db, patient["id"])
+    reading_id = device_post(client, key, heart_rate=78.0, spo2=97.0, finger_detected=True).json()["reading_id"]
+    complete(client, physio, reading_id)
+
+    plain = client.post("/api/v1/reports", headers=physio, json={"patient_id": patient["id"]}).json()
+    assert plain["summary"]["model_output_included"] is False
+    assert plain["summary"]["model_appendix"] is None
+
+    with_model = client.post(
+        "/api/v1/reports", headers=physio,
+        json={"patient_id": patient["id"], "include_model_output": True},
+    ).json()
+    appendix = with_model["summary"]["model_appendix"]
+    assert with_model["summary"]["model_output_included"] is True
+    assert appendix["included"] is True
+    assert appendix["scored_readings"] == 1
+    assert appendix["items"][0]["label"]
+    assert "not a diagnosis" in appendix["note"].lower()
+
+
+def test_report_counts_a_completed_reading_as_measured(client, db, physio):
+    patient = create_patient(client, physio)
+    key = create_device(db, patient["id"])
+    reading_id = device_post(client, key, heart_rate=78.0, spo2=97.0, finger_detected=True).json()["reading_id"]
+    complete(client, physio, reading_id)
+    report = client.post("/api/v1/reports", headers=physio, json={"patient_id": patient["id"]}).json()
+    coverage = report["summary"]["readings"]["measurement_coverage"]
+    assert coverage["blood_pressure"] == 1.0
+    assert coverage["temperature"] == 1.0

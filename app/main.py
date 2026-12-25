@@ -2,16 +2,18 @@
 import logging
 import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.config import config
 from app.db import close_pool, open_pool
 from app.errors import ApiError
-from app.routers import audit, auth, device, health, patients, readings, reports, sessions, users
+from app.routers import agent, audit, auth, device, health, patients, readings, reports, sessions, users
 
 log = logging.getLogger("physio")
 
@@ -113,9 +115,25 @@ for router in (
     device.router,
     sessions.router,
     reports.router,
+    agent.router,
     audit.router,
 ):
     app.include_router(router, prefix="/api/v1")
 
 app.include_router(health.router, prefix="/api/v1")
 app.include_router(health.router)
+
+# The clinician console is served from the same process when a build is present, so
+# the local demo is one command and one port. The API routes above are matched first.
+DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+if DIST.is_dir():
+    assets = DIST / "assets"
+    if assets.is_dir():
+        app.mount("/assets", StaticFiles(directory=assets), name="assets")
+
+    @app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    def serve_console(full_path: str):
+        candidate = (DIST / full_path).resolve()
+        if full_path and candidate.is_file() and DIST.resolve() in candidate.parents:
+            return FileResponse(candidate)
+        return FileResponse(DIST / "index.html")
